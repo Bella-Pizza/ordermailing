@@ -131,6 +131,7 @@
       :task="checklistTask"
       @close="checklistOpen = false"
       @toggle="toggleChecklistItem"
+      @finish="finishChecklistTask"
       @edit-task="(task) => openTaskSheet({ task })"
       @edit-series="openEditRecurringById"
     />
@@ -674,6 +675,17 @@ async function toggleChecklistItem(index: number, done: boolean) {
     if (card) completeTask(latest, card, false);
   }
 }
+// A fill-up the fridge couldn't fully supply: finished with items still open. The recount
+// that follows finds what the makeline is still missing.
+async function finishChecklistTask() {
+  const task = checklistTask.value;
+  if (!task) return;
+  checklistOpen.value = false;
+  await sleep(320);
+  const card = root.value?.querySelector<HTMLElement>(`[data-task-id="${task.id}"] .todo-card`);
+  if (card) completeTask(task, card, false);
+}
+
 // The count is done and the server has written the "to prepare" list: the count card
 // flies into the drawer, and the list shows up on the board.
 async function onStockFinished(result: StockStepResult) {

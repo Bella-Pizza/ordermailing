@@ -68,6 +68,8 @@ import { useLocale } from "@/lib/useLocale";
 const props = defineProps<{ task: TodoTask; dateLabel?: string; overdue?: boolean }>();
 // A "count the stock" card shows how far the count has got; any other task, its checklist.
 const isCount = computed(() => props.task.stock?.kind === "count");
+// A fill-up can be finished with items open (the fridge may be out of a product): its list explains how.
+const isFill = computed(() => props.task.stock?.kind === "fill");
 const checklistTotal = computed(() => (isCount.value ? (props.task.stock?.total ?? 0) : (props.task.checklist?.length ?? 0)));
 const checklistDone = computed(() =>
   isCount.value ? (props.task.stock?.done ?? 0) : (props.task.checklist?.filter((i) => i.done).length ?? 0),
@@ -112,7 +114,7 @@ function refuse() {
 
 function complete() {
   // A count isn't finished by ticking it: it's opened, counted, and finished from there.
-  if (isCount.value) return emit("edit");
+  if (isCount.value || (isFill.value && remaining.value > 0)) return emit("edit");
   if (remaining.value > 0) return refuse();
   checked.value = true;
   emit("complete", card.value!, false);
@@ -164,7 +166,7 @@ function onPointerUp(event: PointerEvent) {
   armed.value = false;
   emit("swiped");
 
-  if (offset.value > 0 && isCount.value) {
+  if (offset.value > 0 && (isCount.value || (isFill.value && remaining.value > 0))) {
     offset.value = 0;
     emit("edit");
   } else if (offset.value > 0 && remaining.value > 0) {

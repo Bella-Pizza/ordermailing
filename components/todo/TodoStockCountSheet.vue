@@ -100,7 +100,11 @@ const saveError = ref(false);
 const finishError = ref(false);
 const list = ref<HTMLElement | null>(null);
 
-const lines = computed(() => stockLines(items.value, counts.value, weekday.value));
+// The recount covers only the products that were short on the first count.
+const only = ref<string[] | null>(null);
+const lines = computed(() =>
+  stockLines(items.value, counts.value, weekday.value).filter((line) => !only.value || only.value.includes(line.item.id)),
+);
 const progress = computed(() => countProgress(lines.value, location.value));
 const remaining = computed(() => progress.value.total - progress.value.counted);
 const rows = computed(() =>
@@ -120,6 +124,7 @@ async function load() {
     ]);
     items.value = stock.items;
     counts.value = saved.counts;
+    only.value = saved.only;
     status.value = "ready";
   } catch (err) {
     if (isUnauthorized(err)) emit("error", err);
@@ -181,6 +186,7 @@ async function sync() {
       fetchStockCount(props.storeId, props.token, target.value, round.value),
     ]);
     items.value = stock.items;
+    only.value = saved.only;
     if (version === localVersion && !dirty.size) counts.value = saved.counts;
   } catch {
     /* a missed refresh is fine */

@@ -9,6 +9,8 @@
         <div class="bar"><div class="bar-fill" :style="{ transform: `scaleX(${total ? doneCount / total : 0})` }" /></div>
       </div>
 
+      <p v-if="isFill" class="fill-hint">{{ t("todo.stock.fill.hint") }}</p>
+
       <ul class="items">
         <li v-for="(item, index) in task.checklist" :key="`${index}-${item.name}`">
           <button
@@ -30,6 +32,10 @@
           </button>
         </li>
       </ul>
+
+      <button v-if="isFill && doneCount < total" class="finish-partial state-layer" type="button" @click="emit('finish')">
+        {{ t("todo.stock.fill.finish", { n: total - doneCount }) }}
+      </button>
 
       <div class="actions">
         <button v-if="task.recurringId && !isPrep" class="text-button state-layer" type="button" @click="emit('editSeries', task.recurringId)">
@@ -56,6 +62,8 @@ import { useLocale } from "@/lib/useLocale";
 const props = defineProps<{ open: boolean; task: TodoTask | null }>();
 const emit = defineEmits<{
   close: [];
+  /** Finish the task although some items are still open (a fill-up the fridge couldn't fully supply) */
+  finish: [];
   toggle: [index: number, done: boolean];
   editTask: [task: TodoTask];
   editSeries: [recurringId: string];
@@ -71,11 +79,36 @@ const isPrep = computed(() => props.task?.stock?.kind === "prep" || props.task?.
 const partsText = (item: ChecklistItem) =>
   item.parts?.makeline ? t("todo.stock.parts.makeline", { n: formatQty(item.parts.makeline) }) : "";
 
+// Filling up the makeline is not always possible: the fridge may be out of a product.
+// What was filled is ticked; the rest can be left, and the recount finds what is still missing.
+const isFill = computed(() => props.task?.stock?.kind === "fill");
+
 const total = computed(() => props.task?.checklist?.length ?? 0);
 const doneCount = computed(() => props.task?.checklist?.filter((i) => i.done).length ?? 0);
 </script>
 
 <style scoped>
+.fill-hint {
+  margin-bottom: 10px;
+  color: var(--on-surface-variant);
+  font-size: 14px;
+}
+
+.finish-partial {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 56px;
+  margin-top: 12px;
+  padding: 0 20px;
+  border-radius: 28px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-size: 16px;
+  font-weight: 600;
+}
+
 .progress {
   position: sticky;
   top: -8px;

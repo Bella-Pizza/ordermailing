@@ -90,6 +90,14 @@ async function makeStep(storeId: string, id: string, fields: StepFields) {
   await pruneCategories(storeId, category.id);
 }
 
+/**
+ * The recount only covers the products that were short on the first count, the ones on the
+ * fill-up list: a product that was already at its ideal has nothing to recount. null: no
+ * list to go by, so every product is counted.
+ */
+const recountOnly = (data: Record<string, any> | undefined): Set<string> | null =>
+  data?.memo?.fill ? new Set(Object.keys(data.memo.fill)) : null;
+
 const countStep = (target: string, dueDate: string, location: Location, round: Round): StepFields => ({
   title: "Stock count",
   dueDate,
@@ -244,7 +252,13 @@ stockRouter.delete("/items/:itemId", async (c) => {
 stockRouter.get("/counts/:date", async (c) => {
   const date = targetDateParam(c);
   const data = (await stockCountsOf(storeIdParam(c)).doc(date).get()).data();
-  return c.json({ targetDate: date, counts: (data?.[countsField(roundOf(c.req.query("round")))] ?? {}) as StockCounts });
+  const round = roundOf(c.req.query("round"));
+  const only = round === 2 ? recountOnly(data) : null;
+  return c.json({
+    targetDate: date,
+    counts: (data?.[countsField(round)] ?? {}) as StockCounts,
+    only: only ? [...only] : null,
+  });
 });
 
 // PATCH /counts/:date — set (or clear, with null) ONE product's count in ONE place.
@@ -297,7 +311,10 @@ stockRouter.post("/counts/:date/finish", async (c) => {
     tasksOf(storeId).doc(stepId).get(),
   ]);
   const data = countSnap.data();
-  const lines = stockLines(items, (data?.[countsField(round)] ?? {}) as StockCounts, weekdayOfIso(date));
+  const only = round === 2 ? recountOnly(data) : null;
+  const lines = stockLines(items, (data?.[countsField(round)] ?? {}) as StockCounts, weekdayOfIso(date)).filter(
+    (line) => !only || only.has(line.item.id),
+  );
   const mine = countProgress(lines, place);
   if (!mine.total) throw new HTTPException(409, { message: "Nothing to count for that day" });
   if (mine.counted < mine.total) return c.json({ error: "incomplete", remaining: mine.total - mine.counted }, 409);
@@ -457,7 +474,10 @@ export async function withStockProgress(storeId: string, tasks: Record<string, a
     const location: Location = card.stock.location === "chambre" ? "chambre" : "makeline";
     const round = roundOf(card.stock.round);
     const counts = (snaps[index].data()?.[countsField(round)] ?? {}) as StockCounts;
-    const lines = stockLines(config.items, counts, weekdayOfIso(card.stock.targetDate));
+    const only = round === 2 ? recountOnly(snaps[index].data()) : null;
+    const lines = stockLines(config.items, counts, weekdayOfIso(card.stock.targetDate)).filter(
+      (line) => !only || only.has(line.item.id),
+    );
     const { total, counted } = countProgress(lines, location);
     card.stock = { ...card.stock, location, round, total, done: counted };
   });

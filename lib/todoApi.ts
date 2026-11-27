@@ -155,7 +155,7 @@ export const deleteStockItem = (storeId: string, token: string, itemId: string) 
   request<{ ok: true }>(`/stores/${storeId}/stock/items/${itemId}`, { method: "DELETE", token });
 
 export const fetchStockCount = (storeId: string, token: string, date: string, round: 1 | 2 = 1) =>
-  request<{ targetDate: string; counts: StockCounts }>(`/stores/${storeId}/stock/counts/${date}?round=${round}`, { token });
+  request<{ targetDate: string; counts: StockCounts; only: string[] | null }>(`/stores/${storeId}/stock/counts/${date}?round=${round}`, { token });
 
 export const setStockCount = (
   storeId: string,
