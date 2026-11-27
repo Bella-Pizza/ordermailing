@@ -20,7 +20,7 @@ import {
   tasksOf,
   useCategory,
 } from "../todo-shared";
-import { ensureStockCards, loadStockConfig, stockRouter, withStockProgress } from "../stock";
+import { ensureStockCards, loadStockConfig, onFillToggled, stockRouter, withStockProgress } from "../stock";
 
 // Public router: there is no Firebase login here. Everything except the store list
 // and PIN check requires the per-store token that a correct PIN hands out.
@@ -491,6 +491,8 @@ todo.patch("/stores/:storeId/tasks/:taskId", async (c) => {
 
   if (Object.keys(update).length) await ref.update(update);
   if (update.categoryId) await pruneCategories(storeId, update.categoryId as string);
+  // Ticking off "Fill up Makeline" is what brings the recount of the makeline
+  if ("completed" in body) await onFillToggled(storeId, current.data()!, update.completedAt !== null);
 
   return c.json(serialize(await ref.get()));
 });

@@ -51,7 +51,6 @@ import { Check, Pencil, Repeat } from "lucide-vue-next";
 import TodoSheet from "./TodoSheet.vue";
 import { taskTitle, type ChecklistItem, type TodoTask } from "@/lib/todoApi";
 import { formatQty } from "@/lib/stockCalc";
-import { LOCATIONS } from "@/lib/stockCalc";
 import { useLocale } from "@/lib/useLocale";
 
 const props = defineProps<{ open: boolean; task: TodoTask | null }>();
@@ -64,13 +63,13 @@ const emit = defineEmits<{
 const { t, locale } = useLocale();
 
 // The stock card's "to prepare" list is made from a count, so it isn't edited like other tasks
-const isPrep = computed(() => props.task?.stock?.kind === "prep");
+// The fill-up list and the final list are both stock lists: amounts to prepare, not a limit, and no editing.
+const isPrep = computed(() => props.task?.stock?.kind === "prep" || props.task?.stock?.kind === "fill");
 
 /** Where a prepared quantity is missing: "cold room 2 · makeline 1" */
+// "6 Chorizo (2 Makeline)": how much of the total is for the makeline; the rest is for the fridge.
 const partsText = (item: ChecklistItem) =>
-  LOCATIONS.filter((location) => item.parts?.[location])
-    .map((location) => t(`todo.stock.parts.${location}`, { n: formatQty(item.parts![location]!) }))
-    .join(" · ");
+  item.parts?.makeline ? t("todo.stock.parts.makeline", { n: formatQty(item.parts.makeline) }) : "";
 
 const total = computed(() => props.task?.checklist?.length ?? 0);
 const doneCount = computed(() => props.task?.checklist?.filter((i) => i.done).length ?? 0);

@@ -20,18 +20,19 @@ export type TodoTask = {
   /** That day's items to tick off, when the recurring task has a checklist */
   checklist?: ChecklistItem[] | null;
   /**
-   * Set on the stock card's own tasks: the "count the stock" card for a day, and the
-   * "to prepare" list that comes out of that count. `done`/`total` are how far the
-   * count has got, filled in by the server for count cards.
+   * Set on the stock card's own tasks, one chain per open day: counting the makeline,
+   * filling it up, recounting it, counting the fridge, and the final list to prepare.
+   * `done`/`total` are how far a count has got, filled in by the server for count cards.
    */
   stock?: {
-    kind: "count" | "prep";
-    /** The place a count card counts, or a prep list is for. The fridge ("chambre") card is locked until the makeline is done. */
+    /** count: "Count Makeline", "Recount Makeline" or "Count fridge"; fill: "Fill up Makeline"; prep: the final list */
+    kind: "count" | "fill" | "prep";
+    /** The place a count counts. The makeline is counted twice: round 1 before filling it up, round 2 after. */
     location?: Location;
+    round?: 1 | 2;
     targetDate: string;
     done?: number;
     total?: number;
-    locked?: boolean;
   };
 };
 
@@ -153,11 +154,8 @@ export const updateStockItem = (
 export const deleteStockItem = (storeId: string, token: string, itemId: string) =>
   request<{ ok: true }>(`/stores/${storeId}/stock/items/${itemId}`, { method: "DELETE", token });
 
-export const fetchStockCount = (storeId: string, token: string, date: string) =>
-  request<{ targetDate: string; counts: StockCounts; finishedAt: string | null; makelineFinished: boolean }>(
-    `/stores/${storeId}/stock/counts/${date}`,
-    { token },
-  );
+export const fetchStockCount = (storeId: string, token: string, date: string, round: 1 | 2 = 1) =>
+  request<{ targetDate: string; counts: StockCounts }>(`/stores/${storeId}/stock/counts/${date}?round=${round}`, { token });
 
 export const setStockCount = (
   storeId: string,
@@ -166,19 +164,22 @@ export const setStockCount = (
   itemId: string,
   location: Location,
   value: number | null,
+  round: 1 | 2 = 1,
 ) =>
   request<{ ok: true }>(`/stores/${storeId}/stock/counts/${date}`, {
     method: "PATCH",
     token,
-    body: { itemId, location, value },
+    body: { itemId, location, value, round },
   });
 
-/** Finishes one place: writes that place's "to prepare" list. The makeline also unlocks the fridge. */
-export const finishStockCount = (storeId: string, token: string, date: string, location: Location) =>
-  request<{ location: Location; prepare: number }>(`/stores/${storeId}/stock/counts/${date}/finish`, {
+/** What finishing a count made next: the fill-up list, the next count, or the final list. */
+export type StockStepResult = { message: "fill" | "full" | "recounted" | "prep" | "none"; count: number };
+
+export const finishStockCount = (storeId: string, token: string, date: string, location: Location, round: 1 | 2 = 1) =>
+  request<StockStepResult>(`/stores/${storeId}/stock/counts/${date}/finish`, {
     method: "POST",
     token,
-    body: { location },
+    body: { location, round },
   });
 
 export const createRecurring = (storeId: string, token: string, input: RecurringInput) =>
@@ -270,13 +271,14 @@ export function taskTitle(
 ): string {
   if (!task.stock) return task.title;
   const day = weekdayName(weekdayOf(task.stock.targetDate), locale);
+  if (task.stock.kind === "fill") return t("todo.stock.fillTitle");
   if (task.stock.kind === "prep") {
-    // A list made before the places were split has no place: it keeps the plain title.
-    // The makeline's is filled on the day it is counted, so it needs no day in its name.
+    // A list from before the chain was made per place has one: it keeps its own title.
     const key = task.stock.location ? `todo.stock.prepTitle.${task.stock.location}` : "todo.stock.prepTitle";
     return t(key, { day });
   }
-  return t(task.stock.location === "chambre" ? "todo.stock.countTitle.chambre" : "todo.stock.countTitle.makeline", { day });
+  const step = task.stock.location === "chambre" ? "chambre" : task.stock.round === 2 ? "recount" : "makeline";
+  return t(`todo.stock.countTitle.${step}`, { day });
 }
 
 /** Full day name, e.g. for screen readers next to the two-letter abbreviation. */

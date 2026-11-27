@@ -238,9 +238,9 @@ import {
   TodoApiError,
   updateRecurring,
   updateTask,
-  type Location,
   type RecurringInput,
   type RecurringTask,
+  type StockStepResult,
   type TaskInput,
   type TodoCategory,
   type TodoStore,
@@ -545,6 +545,7 @@ async function completeTask(task: TodoTask, card: HTMLElement, swiped: boolean) 
   showSnackbar(t("todo.board.taskCompleted"), () => reopenTask(done, saved));
   try {
     await saved;
+    if (task.stock?.kind === "fill") await load(); // the recount of the makeline appears
   } catch (err) {
     completed.value = completed.value.filter((item) => item.id !== task.id);
     open.value = [...open.value, task];
@@ -561,6 +562,7 @@ async function reopenTask(task: TodoTask, afterSave?: Promise<unknown>) {
       await afterSave?.catch(() => undefined); // An undo must land after the completion it undoes
       await updateTask(props.store.id, props.token, task.id, { completed: false });
     });
+    if (task.stock?.kind === "fill") await load();
   } catch (err) {
     open.value = open.value.filter((item) => item.id !== task.id);
     completed.value = [task, ...completed.value];
@@ -633,7 +635,6 @@ const openAdd = () => openTaskSheet({});
 // A task with a checklist opens the list to tick off; its details are a tap further.
 function openEdit(task: TodoTask) {
   if (task.stock?.kind === "count") {
-    if (task.stock.locked) return showSnackbar(t("todo.stock.locked"));
     stockCountTaskId.value = task.id;
     stockCountOpen.value = true;
   } else if (task.checklist?.length) {
@@ -675,14 +676,14 @@ async function toggleChecklistItem(index: number, done: boolean) {
 }
 // The count is done and the server has written the "to prepare" list: the count card
 // flies into the drawer, and the list shows up on the board.
-async function onStockFinished(location: Location, prepare: number) {
+async function onStockFinished(result: StockStepResult) {
   const card = stockCountTask.value
     ? root.value?.querySelector<HTMLElement>(`[data-task-id="${stockCountTask.value.id}"] .todo-card`)
     : null;
   stockCountOpen.value = false;
   await sleep(320); // lets the sheet slide away first
   if (card?.isConnected) flyToDrawer(card);
-  showSnackbar(prepare ? t(`todo.stock.finished.${location}`, { n: prepare }) : t(`todo.stock.finishedNone.${location}`));
+  showSnackbar(t(`todo.stock.done.${result.message}`, { n: result.count }));
   await load();
 }
 

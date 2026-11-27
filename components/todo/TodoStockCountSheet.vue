@@ -1,5 +1,5 @@
 <template>
-  <TodoSheet :open="open" :title="t(`todo.stock.countSheetTitle.${location}`)" @close="emit('close')">
+  <TodoSheet :open="open" :title="t(`todo.stock.countSheetTitle.${step}`)" @close="emit('close')">
     <template #top>
       <div
         class="meter"
@@ -16,7 +16,7 @@
         </div>
         <div class="bar"><div class="bar-fill" :style="{ transform: `scaleX(${progress.total ? progress.counted / progress.total : 0})` }" /></div>
       </div>
-      <p class="hint">{{ t(`todo.stock.hint.${location}`) }}</p>
+      <p class="hint">{{ t(`todo.stock.hint.${step}`) }}</p>
     </template>
 
     <div v-if="status === 'loading'" class="skeletons" aria-hidden="true">
@@ -27,8 +27,6 @@
       <p>{{ t("todo.stock.loadError") }}</p>
       <button class="text-button state-layer" type="button" @click="load">{{ t("todo.retry") }}</button>
     </div>
-
-    <p v-else-if="locked" class="message" role="status">{{ t("todo.stock.locked") }}</p>
 
     <p v-else-if="!rows.length" class="message">{{ t("todo.stock.noItems") }}</p>
 
@@ -50,9 +48,9 @@
         <button class="link state-layer" type="button" @click="flush">{{ t("todo.retry") }}</button>
       </p>
       <p v-else-if="finishError" class="problem" role="alert">{{ t("todo.stock.finishError") }}</p>
-      <button class="primary state-layer" type="button" :disabled="status !== 'ready' || locked || !rows.length || finishing" @click="onPrimary">
+      <button class="primary state-layer" type="button" :disabled="status !== 'ready' || !rows.length || finishing" @click="onPrimary">
         <span v-if="finishing" class="spinner" aria-hidden="true" />
-        {{ remaining > 0 ? t("todo.stock.next", { n: remaining }) : t(`todo.stock.finish.${location}`) }}
+        {{ remaining > 0 ? t("todo.stock.next", { n: remaining }) : t("todo.stock.finish") }}
       </button>
     </template>
   </TodoSheet>
@@ -70,6 +68,7 @@ import {
   TodoApiError,
   weekdayName,
   type StockCounts,
+  type StockStepResult,
   type StockItem,
   type TodoTask,
   type Weekday,
@@ -78,7 +77,7 @@ import { countProgress, stockLines, weekdayOfIso, type Location } from "@/lib/st
 import { useLocale } from "@/lib/useLocale";
 
 const props = defineProps<{ open: boolean; task: TodoTask | null; storeId: string; token: string }>();
-const emit = defineEmits<{ close: []; finished: [location: Location, prepare: number]; error: [err: unknown] }>();
+const emit = defineEmits<{ close: []; finished: [result: StockStepResult]; error: [err: unknown] }>();
 const { t, locale } = useLocale();
 
 const SAVE_DELAY_MS = 300;
@@ -87,13 +86,15 @@ const SYNC_MS = 8_000;
 const target = computed(() => props.task?.stock?.targetDate ?? "");
 // Each card counts one place: the makeline first, then, once that is done, the fridge.
 const location = computed<Location>(() => (props.task?.stock?.location === "chambre" ? "chambre" : "makeline"));
+// The makeline is counted twice: before it is filled up, and again after.
+const round = computed<1 | 2>(() => (props.task?.stock?.round === 2 ? 2 : 1));
+const step = computed(() => (location.value === "chambre" ? "chambre" : round.value === 2 ? "recount" : "makeline"));
 const weekday = computed(() => (target.value ? weekdayOfIso(target.value) : 1));
 const dayName = computed(() => weekdayName(weekday.value as Weekday, locale.value));
 
 const status = ref<"loading" | "ready" | "error">("loading");
 const items = ref<StockItem[]>([]);
 const counts = ref<StockCounts>({});
-const makelineFinished = ref(false);
 const finishing = ref(false);
 const saveError = ref(false);
 const finishError = ref(false);
@@ -105,8 +106,6 @@ const remaining = computed(() => progress.value.total - progress.value.counted);
 const rows = computed(() =>
   lines.value.filter((line) => line[location.value]).map((line) => ({ item: line.item, line: line[location.value]! })),
 );
-// The fridge can only be counted once the makeline is finished.
-const locked = computed(() => location.value === "chambre" && !makelineFinished.value);
 
 const isUnauthorized = (err: unknown) => err instanceof TodoApiError && err.status === 401;
 
@@ -117,11 +116,10 @@ async function load() {
   try {
     const [stock, saved] = await Promise.all([
       fetchStock(props.storeId, props.token),
-      fetchStockCount(props.storeId, props.token, target.value),
+      fetchStockCount(props.storeId, props.token, target.value, round.value),
     ]);
     items.value = stock.items;
     counts.value = saved.counts;
-    makelineFinished.value = saved.makelineFinished;
     status.value = "ready";
   } catch (err) {
     if (isUnauthorized(err)) emit("error", err);
@@ -156,7 +154,7 @@ async function flush() {
   dirty.clear();
 
   const results = await Promise.allSettled(
-    batch.map(([, change]) => setStockCount(props.storeId, props.token, target.value, change.itemId, change.location, change.value)),
+    batch.map(([, change]) => setStockCount(props.storeId, props.token, target.value, change.itemId, change.location, change.value, round.value)),
   );
   let failed = false;
   results.forEach((result, index) => {
@@ -180,10 +178,9 @@ async function sync() {
     // Products added meanwhile (say, a missing one added from the Stock button) show up too
     const [stock, saved] = await Promise.all([
       fetchStock(props.storeId, props.token),
-      fetchStockCount(props.storeId, props.token, target.value),
+      fetchStockCount(props.storeId, props.token, target.value, round.value),
     ]);
     items.value = stock.items;
-    makelineFinished.value = saved.makelineFinished;
     if (version === localVersion && !dirty.size) counts.value = saved.counts;
   } catch {
     /* a missed refresh is fine */
@@ -221,8 +218,7 @@ async function onPrimary() {
   finishing.value = true;
   finishError.value = false;
   try {
-    const result = await finishStockCount(props.storeId, props.token, target.value, location.value);
-    emit("finished", location.value, result.prepare);
+    emit("finished", await finishStockCount(props.storeId, props.token, target.value, location.value, round.value));
   } catch (err) {
     if (isUnauthorized(err)) emit("error", err);
     finishError.value = true;

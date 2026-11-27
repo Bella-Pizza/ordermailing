@@ -19,7 +19,6 @@ import {
 } from "./todo-shared";
 import {
   LOCATIONS,
-  COUNT_ORDER,
   countProgress,
   isQty,
   nextOpenDate,
@@ -35,28 +34,68 @@ import {
 // The stock card. Per product, the ideal quantity for each weekday in two places (the
 // back storage and the service fridge) lives in ONE document, stock/config, whose
 // changes are field-level so two people editing different cells never overwrite each
-// other. The day before every open day a "count the stock" card appears on the board;
-// that is two count cards in a row: "count the makeline" first, and only once that is
-// finished "count the cold room" unlocks. Each place then gets its own checklist (ideal -
-// counted, for that place only) the moment it is counted:
-//   - the makeline: "Fill up Makeline", due the SAME day, since it is filled right away;
-//   - the cold room: "Prepare and fill", due the next open day.
+// other. The day before every open day a chain of single tasks runs, each one made when
+// the one before it is done:
+//   1. "Count Makeline"    -> "Fill up Makeline", the same day, with the quantities set
+//   2. "Fill up Makeline" ticked off -> "Recount Makeline"
+//   3. "Recount Makeline"  -> "Count fridge"
+//   4. "Count fridge"      -> "Prepare", the next open day: what is still missing in both
+// What each count finds missing is remembered on the count itself (stockCounts/{day}.memo).
 
 const MAX_NAME = 60;
 const MAX_ITEMS = 150;
 const STOCK_CATEGORY = "Stock";
 
-// Cards and prep lists are ordinary tasks with fixed IDs keyed on the day they prepare
-// for, so a second device can't create a duplicate. Their titles are written by the
-// page, in the viewer's language, so the stored one is only a neutral fallback.
-// The makeline card keeps the id the old single count card had, so one waiting at the
-// time of the change simply becomes the makeline card.
-const countCardId = (target: string, location: Location = "makeline") =>
-  location === "makeline" ? `stockcount_${target}` : `stockfridge_${target}`;
-/** Bumped when the cards change shape, so the ones still waiting are rebuilt once. */
-const CARDS_VERSION = 2;
-const prepTaskId = (target: string, location: Location) =>
-  location === "makeline" ? `stockprep_${target}` : `stockprepfridge_${target}`;
+// Every step is an ordinary task with a fixed ID keyed on the day it prepares for, so a
+// second device can't create a duplicate. Their titles are written by the page, in the
+// viewer's language, so the stored one is only a neutral fallback.
+const countCardId = (target: string) => `stockcount_${target}`; // step 1; old count cards had this ID too
+const fillTaskId = (target: string) => `stockfill_${target}`;
+const recountCardId = (target: string) => `stockrecount_${target}`;
+const fridgeCardId = (target: string) => `stockcountfridge_${target}`;
+const finalTaskId = (target: string) => `stockfinal_${target}`;
+/** Bumped when the tasks change shape, so the first cards still waiting are rebuilt once. */
+const CARDS_VERSION = 3;
+
+type Round = 1 | 2;
+const roundOf = (value: unknown): Round => (value === 2 || value === "2" ? 2 : 1);
+/** The first count of the makeline and the fridge is kept in `counts`; the recount of the makeline in `recount`. */
+const countsField = (round: Round) => (round === 2 ? "recount" : "counts");
+
+type StepFields = {
+  title: string;
+  dueDate: string;
+  importance: number;
+  checklist?: { name: string; qty: number; done: boolean; parts?: Partial<Record<Location, number>> }[];
+  stock: Record<string, unknown>;
+};
+
+/** Makes one step of the chain, unless it already exists (another device was first, or it was made and finished). */
+async function makeStep(storeId: string, id: string, fields: StepFields) {
+  const category = await useCategory(storeId, STOCK_CATEGORY);
+  await tasksOf(storeId)
+    .doc(id)
+    .create({
+      ...fields,
+      checklist: fields.checklist ?? null,
+      categoryId: category.id,
+      categoryName: category.name,
+      categoryHue: category.hue,
+      completedAt: null,
+      createdAt: new Date().toISOString(),
+    })
+    .catch((err) => {
+      if (err.code !== ALREADY_EXISTS) throw err;
+    });
+  await pruneCategories(storeId, category.id);
+}
+
+const countStep = (target: string, dueDate: string, location: Location, round: Round): StepFields => ({
+  title: "Stock count",
+  dueDate,
+  importance: 2,
+  stock: { kind: "count", location, round, targetDate: target },
+});
 
 type RawItem = { name: string; order?: number; chambre?: Record<string, number>; makeline?: Record<string, number> };
 
@@ -117,9 +156,6 @@ function itemIdParam(c: any): string {
   if (!ID_PATTERN.test(id)) throw new HTTPException(404, { message: "Product not found" });
   return id;
 }
-
-/** The makeline is done: the fridge card is open. (A count finished in one go before the cards were split counts too.) */
-const isMakelineFinished = (counts: Record<string, any> | undefined) => !!(counts?.makelineFinishedAt || counts?.finishedAt);
 
 /** The day a count is for. Kept within a couple of months of now, so nobody can fill the database with junk dates. */
 function targetDateParam(c: any): string {
@@ -204,16 +240,11 @@ stockRouter.delete("/items/:itemId", async (c) => {
   return c.json({ ok: true });
 });
 
-// GET /counts/:date — what has been counted for the day `date` so far
+// GET /counts/:date?round=2 — what has been counted for the day `date` so far
 stockRouter.get("/counts/:date", async (c) => {
   const date = targetDateParam(c);
   const data = (await stockCountsOf(storeIdParam(c)).doc(date).get()).data();
-  return c.json({
-    targetDate: date,
-    counts: (data?.counts ?? {}) as StockCounts,
-    finishedAt: data?.finishedAt ?? null,
-    makelineFinished: isMakelineFinished(data),
-  });
+  return c.json({ targetDate: date, counts: (data?.[countsField(roundOf(c.req.query("round")))] ?? {}) as StockCounts });
 });
 
 // PATCH /counts/:date — set (or clear, with null) ONE product's count in ONE place.
@@ -223,23 +254,23 @@ stockRouter.patch("/counts/:date", async (c) => {
   const date = targetDateParam(c);
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
   const { itemId, location, value } = body as { itemId?: unknown; location?: unknown; value?: unknown };
+  const round = roundOf(body.round);
 
   if (typeof itemId !== "string" || !ID_PATTERN.test(itemId)) throw new HTTPException(400, { message: "Invalid product" });
-  if (!LOCATIONS.includes(location as Location)) throw new HTTPException(400, { message: "Invalid place" });
+  if (!LOCATIONS.includes(location as Location) || (round === 2 && location !== "makeline")) {
+    throw new HTTPException(400, { message: "Invalid place" });
+  }
   if (value !== null && !isQty(value)) throw new HTTPException(400, { message: "Invalid quantity" });
 
-  const [{ items }, saved] = await Promise.all([loadStockConfig(storeId), stockCountsOf(storeId).doc(date).get()]);
+  const { items } = await loadStockConfig(storeId);
   if (!items.some((item) => item.id === itemId)) throw new HTTPException(404, { message: "Product not found" });
-  if (location === "chambre" && !isMakelineFinished(saved.data())) {
-    throw new HTTPException(409, { message: "Finish the makeline first" });
-  }
 
   await stockCountsOf(storeId)
     .doc(date)
     .set(
       {
         targetDate: date,
-        counts: { [itemId]: { [location as string]: value === null ? FieldValue.delete() : value } },
+        [countsField(round)]: { [itemId]: { [location as string]: value === null ? FieldValue.delete() : value } },
         updatedAt: new Date().toISOString(),
       },
       { merge: true },
@@ -247,75 +278,127 @@ stockRouter.patch("/counts/:date", async (c) => {
   return c.json({ ok: true });
 });
 
-// POST /counts/:date/finish { location } — one place is counted: its "to prepare" list is
-// written for that day. Finishing the makeline also unlocks the fridge card.
+// POST /counts/:date/finish { location, round } — one count is done. What it found
+// missing is remembered, and the next task in the chain appears.
 stockRouter.post("/counts/:date/finish", async (c) => {
   const storeId = storeIdParam(c);
   const date = targetDateParam(c);
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
   if (!LOCATIONS.includes(body.location as Location)) throw new HTTPException(400, { message: "Invalid place" });
   const place = body.location as Location;
+  const round = roundOf(body.round);
+  if (round === 2 && place !== "makeline") throw new HTTPException(400, { message: "Invalid place" });
 
-  const [{ items }, countSnap] = await Promise.all([loadStockConfig(storeId), stockCountsOf(storeId).doc(date).get()]);
-  const lines = stockLines(items, (countSnap.data()?.counts ?? {}) as StockCounts, weekdayOfIso(date));
+  const stepId = place === "chambre" ? fridgeCardId(date) : round === 2 ? recountCardId(date) : countCardId(date);
+  const countsRef = stockCountsOf(storeId).doc(date);
+  const [{ items }, countSnap, stepSnap] = await Promise.all([
+    loadStockConfig(storeId),
+    countsRef.get(),
+    tasksOf(storeId).doc(stepId).get(),
+  ]);
+  const data = countSnap.data();
+  const lines = stockLines(items, (data?.[countsField(round)] ?? {}) as StockCounts, weekdayOfIso(date));
   const mine = countProgress(lines, place);
   if (!mine.total) throw new HTTPException(409, { message: "Nothing to count for that day" });
   if (mine.counted < mine.total) return c.json({ error: "incomplete", remaining: mine.total - mine.counted }, 409);
-  if (place === "chambre" && !isMakelineFinished(countSnap.data())) {
-    throw new HTTPException(409, { message: "Finish the makeline first" });
-  }
 
-  const prep = prepList(lines, place);
-  const now = new Date().toISOString();
-  const prepRef = tasksOf(storeId).doc(prepTaskId(date, place));
-  const [existing, cardSnap] = await Promise.all([prepRef.get(), tasksOf(storeId).doc(countCardId(date, place)).get()]);
-  // The makeline is filled the day it is counted (the day its count card is due); the cold
-  // room's list is for the open day itself.
-  const dueDate = place === "makeline" ? ((cardSnap.data()?.dueDate as string | undefined) ?? addDaysIso(date, -1)) : date;
+  // What this count found missing, by product, remembered for the final list.
+  const entries = prepList(lines, place);
+  const missing = Object.fromEntries(entries.map((entry) => [entry.item.id, entry.qty]));
+  const memoKey = place === "chambre" ? "chambre" : round === 2 ? "makeline" : "fill";
+  await countsRef.update({ [`memo.${memoKey}`]: missing, updatedAt: new Date().toISOString() });
 
-  if (existing.exists && existing.data()!.completedAt) {
-    // Already prepared and ticked off: a recount doesn't reopen finished work.
-  } else if (!prep.length) {
-    if (existing.exists) await prepRef.delete();
-  } else {
-    // A recount keeps what was already ticked off, by product.
-    const ticked = new Set(((existing.data()?.checklist ?? []) as { name: string; done: boolean }[]).filter((i) => i.done).map((i) => i.name));
-    const checklist = prep.map((entry) => ({ name: entry.item.name, qty: entry.qty, done: ticked.has(entry.item.name) }));
-    if (existing.exists) {
-      await prepRef.update({ checklist, stock: { kind: "prep", location: place, targetDate: date } });
-    } else {
-      const category = await useCategory(storeId, STOCK_CATEGORY);
-      await prepRef.create({
-        title: "Stock prep",
+  // The makeline steps happen the day it was counted; the final list is for the open day itself.
+  const dueDate = (stepSnap.data()?.dueDate as string | undefined) ?? addDaysIso(date, -1);
+  let message: "fill" | "full" | "recounted" | "prep" | "none";
+  let count = 0;
+
+  if (place === "makeline" && round === 1) {
+    if (entries.length) {
+      await makeStep(storeId, fillTaskId(date), {
+        title: "Fill up Makeline",
         dueDate,
         importance: 3,
-        categoryId: category.id,
-        categoryName: category.name,
-        categoryHue: category.hue,
-        checklist,
-        stock: { kind: "prep", location: place, targetDate: date },
-        completedAt: null,
-        createdAt: now,
+        checklist: entries.map((entry) => ({ name: entry.item.name, qty: entry.qty, done: false })),
+        stock: { kind: "fill", location: "makeline", targetDate: date },
       });
-      await pruneCategories(storeId, category.id);
+      message = "fill";
+      count = entries.length;
+    } else {
+      // Already full: nothing to fill, so nothing to recount either.
+      await countsRef.update({ "memo.makeline": {} });
+      await makeStep(storeId, fridgeCardId(date), countStep(date, dueDate, "chambre", 1));
+      message = "full";
     }
+  } else if (place === "makeline") {
+    await makeStep(storeId, fridgeCardId(date), countStep(date, dueDate, "chambre", 1));
+    message = "recounted";
+  } else {
+    // The last count: what is still missing in the makeline and in the fridge, added up.
+    const makeline = (data?.memo?.makeline ?? {}) as Record<string, number>;
+    const total = items.flatMap((item) => {
+      const part = makeline[item.id] ?? 0;
+      const qty = part + (missing[item.id] ?? 0);
+      return qty > 0 ? [{ name: item.name, qty, parts: part > 0 ? { makeline: part } : undefined }] : [];
+    });
+    const finalRef = tasksOf(storeId).doc(finalTaskId(date));
+    const existing = await finalRef.get();
+    if (existing.exists && existing.data()!.completedAt) {
+      // Already prepared and ticked off: a recount doesn't reopen finished work.
+    } else if (!total.length) {
+      if (existing.exists) await finalRef.delete();
+    } else {
+      // A recount keeps what was already ticked off, by product.
+      const ticked = new Set(((existing.data()?.checklist ?? []) as { name: string; done: boolean }[]).filter((i) => i.done).map((i) => i.name));
+      const checklist = total.map((entry) => ({
+        name: entry.name,
+        qty: entry.qty,
+        done: ticked.has(entry.name),
+        ...(entry.parts ? { parts: entry.parts } : {}),
+      }));
+      if (existing.exists) await finalRef.update({ checklist });
+      else await makeStep(storeId, finalTaskId(date), { title: "Stock prep", dueDate: date, importance: 3, checklist, stock: { kind: "prep", targetDate: date } });
+    }
+    message = total.length ? "prep" : "none";
+    count = total.length;
   }
 
-  await stockCountsOf(storeId)
-    .doc(date)
-    .set({ targetDate: date, [place === "makeline" ? "makelineFinishedAt" : "finishedAt"]: now }, { merge: true });
-  if (cardSnap.exists && cardSnap.data()!.completedAt === null) await cardSnap.ref.update({ completedAt: now });
-
-  return c.json({ location: place, prepare: prep.length });
+  if (stepSnap.exists && stepSnap.data()!.completedAt === null) {
+    await stepSnap.ref.update({ completedAt: new Date().toISOString() });
+  }
+  return c.json({ message, count });
 });
+
+/**
+ * "Fill up Makeline" was ticked off or reopened. Done: the recount appears, to see what
+ * the makeline is still missing. Reopened: the recount goes again, unless it was done.
+ */
+export async function onFillToggled(storeId: string, task: Record<string, any>, completed: boolean) {
+  if (task.stock?.kind !== "fill") return;
+  const target = task.stock.targetDate as string;
+  const recount = tasksOf(storeId).doc(recountCardId(target));
+  if (completed) {
+    // A recount started on an earlier fill is stale now
+    await stockCountsOf(storeId)
+      .doc(target)
+      .update({ recount: FieldValue.delete() })
+      .catch((err) => {
+        if (err.code !== 5) throw err; // 5 = nothing counted yet
+      });
+    await makeStep(storeId, recountCardId(target), countStep(target, task.dueDate, "makeline", 2));
+  } else {
+    const data = (await recount.get()).data();
+    if (data && data.completedAt === null) await recount.delete();
+  }
+}
 
 // ─── Used by the board ────────────────────────────────────────────────────────
 
 /**
- * Puts today's and tomorrow's "fill and count" cards on the board: on every open day,
- * a makeline card and a fridge card for the next open day (the fridge one waits locked
- * until the makeline is done). A day where every quantity is 0 is a closed day: it
- * gets no card, and the count before it prepares for the next open day instead.
+ * Puts today's and tomorrow's "Count Makeline" card on the board: on every open day, a
+ * count for the next open day. The rest of the chain is made as each step is finished. A
+ * day where every quantity is 0 is a closed day: it gets no card, and the count before
+ * it is for the next open day instead.
  *
  * Cards are made once per day and then left alone, so a card someone deleted (say, for
  * a day off) doesn't come back. The exception is when days are opened or closed in the
@@ -340,63 +423,43 @@ export async function ensureStockCards(storeId: string, today: string, config: S
   const through = changed ? null : config.cardsThrough;
   if (through && through >= tomorrow) return;
 
-  let category: Awaited<ReturnType<typeof useCategory>> | null = null;
   for (const date of [today, tomorrow]) {
     if (through && date <= through) continue;
     if (!open.includes(isoWeekday(date))) continue; // closed: nobody counts
     const target = nextOpenDate(date, open)!;
-    category ??= await useCategory(storeId, STOCK_CATEGORY);
-    for (const location of COUNT_ORDER) {
-      await tasksOf(storeId)
-        .doc(countCardId(target, location))
-        .create({
-          title: "Stock count",
-          dueDate: date,
-          importance: 2,
-          categoryId: category.id,
-          categoryName: category.name,
-          categoryHue: category.hue,
-          checklist: null,
-          stock: { kind: "count", location, targetDate: target },
-          completedAt: null,
-          createdAt: new Date().toISOString(),
-        })
-        .catch((err) => {
-          // Made by another device a moment ago, or a count that was already finished
-          if (err.code !== ALREADY_EXISTS) throw err;
-        });
-    }
+    await makeStep(storeId, countCardId(target), countStep(target, date, "makeline", 1));
   }
   await stockConfigOf(storeId).set({ cardsThrough: tomorrow, openSignature: signature, cardsVersion: CARDS_VERSION }, { merge: true });
 }
 
 /**
- * Drops the count cards that are still waiting from today on. What was counted stays
- * on the count itself, so a card that comes back for the same day picks it up again.
+ * Drops the first "Count Makeline" cards that are still waiting from today on, and the
+ * locked fridge cards the earlier version made. What was counted stays on the count
+ * itself, so a card that comes back for the same day picks it up again. Steps further
+ * along the chain are never touched.
  */
 async function removeUpcomingCountCards(storeId: string, today: string) {
   const snap = await tasksOf(storeId).where("completedAt", "==", null).limit(MAX_OPEN).get();
   const batch = db.batch();
   snap.docs
     .filter((doc) => doc.data().stock?.kind === "count" && doc.data().dueDate >= today)
+    .filter((doc) => doc.id.startsWith("stockcount_") || doc.id.startsWith("stockfridge_"))
     .forEach((doc) => batch.delete(doc.ref));
   await batch.commit();
 }
 
-/**
- * Adds "counted / total" to each open count card, worked out from what's been counted so
- * far, and says whether a fridge card is still locked behind the makeline.
- */
+/** Adds "counted / total" to each open count card, worked out from what's been counted so far. */
 export async function withStockProgress(storeId: string, tasks: Record<string, any>[], config: StockConfig) {
   const cards = tasks.filter((task) => task.stock?.kind === "count");
   if (!cards.length) return;
   const snaps = await Promise.all(cards.map((card) => stockCountsOf(storeId).doc(card.stock.targetDate).get()));
   cards.forEach((card, index) => {
     const location: Location = card.stock.location === "chambre" ? "chambre" : "makeline";
-    const data = snaps[index].data();
-    const lines = stockLines(config.items, (data?.counts ?? {}) as StockCounts, weekdayOfIso(card.stock.targetDate));
+    const round = roundOf(card.stock.round);
+    const counts = (snaps[index].data()?.[countsField(round)] ?? {}) as StockCounts;
+    const lines = stockLines(config.items, counts, weekdayOfIso(card.stock.targetDate));
     const { total, counted } = countProgress(lines, location);
-    card.stock = { ...card.stock, location, total, done: counted, locked: location === "chambre" && !isMakelineFinished(data) };
+    card.stock = { ...card.stock, location, round, total, done: counted };
   });
 }
 

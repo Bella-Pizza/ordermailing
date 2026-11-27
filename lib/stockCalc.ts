@@ -2,10 +2,10 @@
 // and by the page (the same numbers live while counting), so the two always agree.
 //
 // Each product has an ideal quantity per weekday in two places: the back storage
-// ("chambre froide") and the little service fridge in front ("makeline"). The day
-// before an open day, both places are counted. Each place is topped up to its own
-// ideal and has its own list: what the makeline is missing is prepared for the makeline,
-// what the cold room is missing for the cold room. They are never added together.
+// ("chambre froide") and the little service fridge in front ("makeline"). Each place
+// is counted on its own and topped up to its own ideal: what is missing there is
+// ideal - counted, never below 0. The tasks that follow from the counts are made on
+// the server (server/stock.ts).
 
 export type Location = "chambre" | "makeline";
 export const LOCATIONS: readonly Location[] = ["chambre", "makeline"];
@@ -110,9 +110,6 @@ export function countProgress(lines: StockLine[], only?: Location): { total: num
   }
   return { total, counted };
 }
-
-/** The places a count card is for, in the order they're counted: makeline first, then the fridge. */
-export const COUNT_ORDER: readonly Location[] = ["makeline", "chambre"];
 
 export type PrepEntry = {
   item: StockItem;
