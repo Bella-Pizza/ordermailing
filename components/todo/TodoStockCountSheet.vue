@@ -85,10 +85,10 @@ const SYNC_MS = 8_000;
 
 const target = computed(() => props.task?.stock?.targetDate ?? "");
 // Each card counts one place: the makeline first, then, once that is done, the fridge.
-const location = computed<Location>(() => (props.task?.stock?.location === "chambre" ? "chambre" : "makeline"));
+const location = computed<Location>(() => props.task?.stock?.location ?? "makeline");
 // The makeline is counted twice: before it is filled up, and again after.
 const round = computed<1 | 2>(() => (props.task?.stock?.round === 2 ? 2 : 1));
-const step = computed(() => (location.value === "chambre" ? "chambre" : round.value === 2 ? "recount" : "makeline"));
+const step = computed(() => (location.value !== "makeline" ? location.value : round.value === 2 ? "recount" : "makeline"));
 const weekday = computed(() => (target.value ? weekdayOfIso(target.value) : 1));
 const dayName = computed(() => weekdayName(weekday.value as Weekday, locale.value));
 

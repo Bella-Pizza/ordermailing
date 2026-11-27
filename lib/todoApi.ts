@@ -22,6 +22,7 @@ export type TodoTask = {
   /**
    * Set on the stock card's own tasks, one chain per open day: counting the makeline,
    * filling it up, recounting it, counting the fridge, and the final list to prepare.
+   * Desserts have a short chain of their own: counting them, and the list to make.
    * `done`/`total` are how far a count has got, filled in by the server for count cards.
    */
   stock?: {
@@ -140,7 +141,7 @@ export const fetchStock = (storeId: string, token: string) =>
 export const createStockItem = (
   storeId: string,
   token: string,
-  body: { name: string; chambre?: Record<string, number>; makeline?: Record<string, number> },
+  body: { name: string; chambre?: Record<string, number>; makeline?: Record<string, number>; dessert?: Record<string, number> },
 ) => request<StockItem>(`/stores/${storeId}/stock/items`, { method: "POST", token, body });
 
 /** Rename a product, or set single quantities (`{ chambre: { "3": 4 } }`); null clears one. */
@@ -148,7 +149,12 @@ export const updateStockItem = (
   storeId: string,
   token: string,
   itemId: string,
-  patch: { name?: string; chambre?: Record<string, number | null>; makeline?: Record<string, number | null> },
+  patch: {
+    name?: string;
+    chambre?: Record<string, number | null>;
+    makeline?: Record<string, number | null>;
+    dessert?: Record<string, number | null>;
+  },
 ) => request<{ ok: true }>(`/stores/${storeId}/stock/items/${itemId}`, { method: "PATCH", token, body: patch });
 
 export const deleteStockItem = (storeId: string, token: string, itemId: string) =>
@@ -173,7 +179,7 @@ export const setStockCount = (
   });
 
 /** What finishing a count made next: the fill-up list, the next count, or the final list. */
-export type StockStepResult = { message: "fill" | "full" | "recounted" | "prep" | "none"; count: number };
+export type StockStepResult = { message: "fill" | "full" | "recounted" | "prep" | "none" | "make" | "nomake"; count: number };
 
 export const finishStockCount = (storeId: string, token: string, date: string, location: Location, round: 1 | 2 = 1) =>
   request<StockStepResult>(`/stores/${storeId}/stock/counts/${date}/finish`, {
@@ -277,7 +283,8 @@ export function taskTitle(
     const key = task.stock.location ? `todo.stock.prepTitle.${task.stock.location}` : "todo.stock.prepTitle";
     return t(key, { day });
   }
-  const step = task.stock.location === "chambre" ? "chambre" : task.stock.round === 2 ? "recount" : "makeline";
+  const place = task.stock.location;
+  const step = place === "chambre" || place === "dessert" ? place : task.stock.round === 2 ? "recount" : "makeline";
   return t(`todo.stock.countTitle.${step}`, { day });
 }
 

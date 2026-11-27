@@ -40,6 +40,8 @@ import {
 //   2. "Fill up Makeline" ticked off -> "Recount Makeline"
 //   3. "Recount Makeline"  -> "Count fridge"
 //   4. "Count fridge"      -> "Prepare", the next open day: what is still missing in both
+// Desserts are a short chain of their own, on every open day where a dessert has a quantity:
+//   "Count desserts"       -> "Make desserts", the next open day: what is missing up to the max
 // What each count finds missing is remembered on the count itself (stockCounts/{day}.memo).
 
 const MAX_NAME = 60;
@@ -54,6 +56,10 @@ const fillTaskId = (target: string) => `stockfill_${target}`;
 const recountCardId = (target: string) => `stockrecount_${target}`;
 const fridgeCardId = (target: string) => `stockcountfridge_${target}`;
 const finalTaskId = (target: string) => `stockfinal_${target}`;
+const dessertCardId = (target: string) => `stockcountdessert_${target}`;
+const makeTaskId = (target: string) => `stockmake_${target}`;
+
+const hasDessert = (items: StockItem[], weekday: number) => items.some((item) => (item.dessert[String(weekday)] ?? 0) > 0);
 /** Bumped when the tasks change shape, so the first cards still waiting are rebuilt once. */
 const CARDS_VERSION = 3;
 
@@ -98,6 +104,35 @@ async function makeStep(storeId: string, id: string, fields: StepFields) {
 const recountOnly = (data: Record<string, any> | undefined): Set<string> | null =>
   data?.memo?.fill ? new Set(Object.keys(data.memo.fill)) : null;
 
+/**
+ * Writes a "to do" list task: made when there is something on it, updated in place on a
+ * recount (what was ticked off stays ticked, by product), removed when nothing is left, and
+ * left alone once it has been finished.
+ */
+async function upsertList(
+  storeId: string,
+  id: string,
+  list: { name: string; qty: number; parts?: Partial<Record<Location, number>> }[],
+  fields: () => Omit<StepFields, "checklist">,
+) {
+  const ref = tasksOf(storeId).doc(id);
+  const existing = await ref.get();
+  if (existing.exists && existing.data()!.completedAt) return; // a recount doesn't reopen finished work
+  if (!list.length) {
+    if (existing.exists) await ref.delete();
+    return;
+  }
+  const ticked = new Set(((existing.data()?.checklist ?? []) as { name: string; done: boolean }[]).filter((i) => i.done).map((i) => i.name));
+  const checklist = list.map((entry) => ({
+    name: entry.name,
+    qty: entry.qty,
+    done: ticked.has(entry.name),
+    ...(entry.parts ? { parts: entry.parts } : {}),
+  }));
+  if (existing.exists) await ref.update({ checklist });
+  else await makeStep(storeId, id, { ...fields(), checklist });
+}
+
 const countStep = (target: string, dueDate: string, location: Location, round: Round): StepFields => ({
   title: "Stock count",
   dueDate,
@@ -105,7 +140,13 @@ const countStep = (target: string, dueDate: string, location: Location, round: R
   stock: { kind: "count", location, round, targetDate: target },
 });
 
-type RawItem = { name: string; order?: number; chambre?: Record<string, number>; makeline?: Record<string, number> };
+type RawItem = {
+  name: string;
+  order?: number;
+  chambre?: Record<string, number>;
+  makeline?: Record<string, number>;
+  dessert?: Record<string, number>;
+};
 
 function toItems(raw: Record<string, RawItem> | undefined): StockItem[] {
   return Object.entries(raw ?? {})
@@ -115,6 +156,7 @@ function toItems(raw: Record<string, RawItem> | undefined): StockItem[] {
       order: value.order ?? 0,
       chambre: value.chambre ?? {},
       makeline: value.makeline ?? {},
+      dessert: value.dessert ?? {},
     }))
     .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
 }
@@ -193,6 +235,7 @@ stockRouter.post("/items", async (c) => {
   if (!name || name.length > MAX_NAME) throw new HTTPException(400, { message: "Invalid name" });
   const chambre = withoutNulls(parseIdeals(body.chambre));
   const makeline = withoutNulls(parseIdeals(body.makeline));
+  const dessert = withoutNulls(parseIdeals(body.dessert));
 
   const id = db.collection("ids").doc().id;
   const ref = stockConfigOf(storeId);
@@ -200,7 +243,7 @@ stockRouter.post("/items", async (c) => {
     const existing = Object.values((await tx.get(ref)).data()?.items ?? {}) as RawItem[];
     if (existing.length >= MAX_ITEMS) throw new HTTPException(400, { message: "Too many products" });
     const order = existing.reduce((highest, entry) => Math.max(highest, entry.order ?? 0), 0) + 1;
-    const created = { name, order, chambre, makeline };
+    const created = { name, order, chambre, makeline, dessert };
     tx.set(ref, { items: { [id]: created }, updatedAt: new Date().toISOString() }, { merge: true });
     return created;
   });
@@ -218,6 +261,7 @@ stockRouter.patch("/items/:itemId", async (c) => {
   const ideals: Record<Location, Record<string, number | null>> = {
     chambre: parseIdeals(body.chambre),
     makeline: parseIdeals(body.makeline),
+    dessert: parseIdeals(body.dessert),
   };
 
   const ref = stockConfigOf(storeId);
@@ -303,7 +347,8 @@ stockRouter.post("/counts/:date/finish", async (c) => {
   const round = roundOf(body.round);
   if (round === 2 && place !== "makeline") throw new HTTPException(400, { message: "Invalid place" });
 
-  const stepId = place === "chambre" ? fridgeCardId(date) : round === 2 ? recountCardId(date) : countCardId(date);
+  const stepId =
+    place === "dessert" ? dessertCardId(date) : place === "chambre" ? fridgeCardId(date) : round === 2 ? recountCardId(date) : countCardId(date);
   const countsRef = stockCountsOf(storeId).doc(date);
   const [{ items }, countSnap, stepSnap] = await Promise.all([
     loadStockConfig(storeId),
@@ -322,12 +367,12 @@ stockRouter.post("/counts/:date/finish", async (c) => {
   // What this count found missing, by product, remembered for the final list.
   const entries = prepList(lines, place);
   const missing = Object.fromEntries(entries.map((entry) => [entry.item.id, entry.qty]));
-  const memoKey = place === "chambre" ? "chambre" : round === 2 ? "makeline" : "fill";
+  const memoKey = place === "chambre" ? "chambre" : place === "dessert" ? "dessert" : round === 2 ? "makeline" : "fill";
   await countsRef.update({ [`memo.${memoKey}`]: missing, updatedAt: new Date().toISOString() });
 
   // The makeline steps happen the day it was counted; the final list is for the open day itself.
   const dueDate = (stepSnap.data()?.dueDate as string | undefined) ?? addDaysIso(date, -1);
-  let message: "fill" | "full" | "recounted" | "prep" | "none";
+  let message: "fill" | "full" | "recounted" | "prep" | "none" | "make" | "nomake";
   let count = 0;
 
   if (place === "makeline" && round === 1) {
@@ -350,6 +395,17 @@ stockRouter.post("/counts/:date/finish", async (c) => {
   } else if (place === "makeline") {
     await makeStep(storeId, fridgeCardId(date), countStep(date, dueDate, "chambre", 1));
     message = "recounted";
+  } else if (place === "dessert") {
+    // Desserts: what is missing up to the max is made on the next open day.
+    const list = entries.map((entry) => ({ name: entry.item.name, qty: entry.qty }));
+    await upsertList(storeId, makeTaskId(date), list, () => ({
+      title: "Make desserts",
+      dueDate: date,
+      importance: 3,
+      stock: { kind: "prep", location: "dessert", targetDate: date },
+    }));
+    message = list.length ? "make" : "nomake";
+    count = list.length;
   } else {
     // The last count: what is still missing in the makeline and in the fridge, added up.
     const makeline = (data?.memo?.makeline ?? {}) as Record<string, number>;
@@ -358,24 +414,12 @@ stockRouter.post("/counts/:date/finish", async (c) => {
       const qty = part + (missing[item.id] ?? 0);
       return qty > 0 ? [{ name: item.name, qty, parts: part > 0 ? { makeline: part } : undefined }] : [];
     });
-    const finalRef = tasksOf(storeId).doc(finalTaskId(date));
-    const existing = await finalRef.get();
-    if (existing.exists && existing.data()!.completedAt) {
-      // Already prepared and ticked off: a recount doesn't reopen finished work.
-    } else if (!total.length) {
-      if (existing.exists) await finalRef.delete();
-    } else {
-      // A recount keeps what was already ticked off, by product.
-      const ticked = new Set(((existing.data()?.checklist ?? []) as { name: string; done: boolean }[]).filter((i) => i.done).map((i) => i.name));
-      const checklist = total.map((entry) => ({
-        name: entry.name,
-        qty: entry.qty,
-        done: ticked.has(entry.name),
-        ...(entry.parts ? { parts: entry.parts } : {}),
-      }));
-      if (existing.exists) await finalRef.update({ checklist });
-      else await makeStep(storeId, finalTaskId(date), { title: "Stock prep", dueDate: date, importance: 3, checklist, stock: { kind: "prep", targetDate: date } });
-    }
+    await upsertList(storeId, finalTaskId(date), total, () => ({
+      title: "Stock prep",
+      dueDate: date,
+      importance: 3,
+      stock: { kind: "prep", targetDate: date },
+    }));
     message = total.length ? "prep" : "none";
     count = total.length;
   }
@@ -423,7 +467,9 @@ export async function onFillToggled(storeId: string, task: Record<string, any>, 
  */
 export async function ensureStockCards(storeId: string, today: string, config: StockConfig) {
   const open = openWeekdays(config.items);
-  const signature = open.join("");
+  // Desserts count too: adding the first dessert, or one on a new day, rebuilds the waiting cards once.
+  const dessertDays = [1, 2, 3, 4, 5, 6, 7].filter((day) => hasDessert(config.items, day));
+  const signature = open.join("") + (dessertDays.length ? `|${dessertDays.join("")}` : "");
   const tomorrow = addDaysIso(today, 1);
 
   const changed =
@@ -440,11 +486,18 @@ export async function ensureStockCards(storeId: string, today: string, config: S
   const through = changed ? null : config.cardsThrough;
   if (through && through >= tomorrow) return;
 
+  const items = config.items;
   for (const date of [today, tomorrow]) {
     if (through && date <= through) continue;
     if (!open.includes(isoWeekday(date))) continue; // closed: nobody counts
     const target = nextOpenDate(date, open)!;
-    await makeStep(storeId, countCardId(target), countStep(target, date, "makeline", 1));
+    // The makeline chain needs something in the makeline to count that day
+    if (items.some((item) => (item.makeline[String(weekdayOfIso(target))] ?? 0) > 0)) {
+      await makeStep(storeId, countCardId(target), countStep(target, date, "makeline", 1));
+    }
+    if (hasDessert(config.items, weekdayOfIso(target))) {
+      await makeStep(storeId, dessertCardId(target), countStep(target, date, "dessert", 1));
+    }
   }
   await stockConfigOf(storeId).set({ cardsThrough: tomorrow, openSignature: signature, cardsVersion: CARDS_VERSION }, { merge: true });
 }
@@ -460,7 +513,7 @@ async function removeUpcomingCountCards(storeId: string, today: string) {
   const batch = db.batch();
   snap.docs
     .filter((doc) => doc.data().stock?.kind === "count" && doc.data().dueDate >= today)
-    .filter((doc) => doc.id.startsWith("stockcount_") || doc.id.startsWith("stockfridge_"))
+    .filter((doc) => /^stock(count|fridge|countdessert)_/.test(doc.id))
     .forEach((doc) => batch.delete(doc.ref));
   await batch.commit();
 }
@@ -471,7 +524,7 @@ export async function withStockProgress(storeId: string, tasks: Record<string, a
   if (!cards.length) return;
   const snaps = await Promise.all(cards.map((card) => stockCountsOf(storeId).doc(card.stock.targetDate).get()));
   cards.forEach((card, index) => {
-    const location: Location = card.stock.location === "chambre" ? "chambre" : "makeline";
+    const location: Location = card.stock.location === "chambre" || card.stock.location === "dessert" ? card.stock.location : "makeline";
     const round = roundOf(card.stock.round);
     const counts = (snaps[index].data()?.[countsField(round)] ?? {}) as StockCounts;
     const only = round === 2 ? recountOnly(snaps[index].data()) : null;
@@ -492,7 +545,7 @@ export async function copyStockConfig(sourceStoreId: string, targetStoreId: stri
   if (!source.items.length) return "none";
   if (target.items.length) return "skipped";
   const items = Object.fromEntries(
-    source.items.map((item) => [db.collection("ids").doc().id, { name: item.name, order: item.order, chambre: item.chambre, makeline: item.makeline }]),
+    source.items.map((item) => [db.collection("ids").doc().id, { name: item.name, order: item.order, chambre: item.chambre, makeline: item.makeline, dessert: item.dessert }]),
   );
   await stockConfigOf(targetStoreId).set({ items, updatedAt: new Date().toISOString() }, { merge: true });
   return "copied";

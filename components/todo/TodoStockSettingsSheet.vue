@@ -178,7 +178,7 @@ watch(
     // Every time the sheet opens, it starts with a clean form
     addOpen.value = false;
     addName.value = "";
-    addQty.value = { chambre: "", makeline: "" };
+    addQty.value = { chambre: "", makeline: "", dessert: "" };
     addError.value = "";
     lastAdded.value = null;
     load();
@@ -298,7 +298,7 @@ onBeforeUnmount(() => clearTimeout(confirmTimer));
 // Anything finer (a day with more or less) is a tap in the list afterwards.
 const addOpen = ref(false);
 const addName = ref("");
-const addQty = ref<Record<Location, string>>({ chambre: "", makeline: "" });
+const addQty = ref<Record<Location, string>>({ chambre: "", makeline: "", dessert: "" });
 const addBusy = ref(false);
 const addError = ref("");
 const lastAdded = ref<StockItem | null>(null);
@@ -324,8 +324,12 @@ async function addItem() {
   const name = addName.value.trim().replace(/\s+/g, " ");
   if (!name || addBusy.value) return;
 
-  const amounts = { chambre: readQty(addQty.value.chambre), makeline: readQty(addQty.value.makeline) };
-  if (amounts.chambre === undefined || amounts.makeline === undefined) {
+  const amounts = {
+    chambre: readQty(addQty.value.chambre),
+    makeline: readQty(addQty.value.makeline),
+    dessert: readQty(addQty.value.dessert),
+  };
+  if (amounts.chambre === undefined || amounts.makeline === undefined || amounts.dessert === undefined) {
     addError.value = t("todo.stock.addBadQty");
     return;
   }
@@ -344,6 +348,7 @@ async function addItem() {
       name,
       ...(amounts.chambre ? { chambre: everyDay(amounts.chambre) } : {}),
       ...(amounts.makeline ? { makeline: everyDay(amounts.makeline) } : {}),
+      ...(amounts.dessert ? { dessert: everyDay(amounts.dessert) } : {}),
     });
     items.value = [...items.value, created];
     lastAdded.value = created;
@@ -352,7 +357,7 @@ async function addItem() {
     addOpen.value = true;
     // Ready for the next one
     addName.value = "";
-    addQty.value = { chambre: "", makeline: "" };
+    addQty.value = { chambre: "", makeline: "", dessert: "" };
     await nextTick();
     addNameInput.value?.focus();
   } catch (err) {
@@ -390,7 +395,7 @@ function focusNextCell(event: KeyboardEvent) {
 <style scoped>
 .tabs {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   padding: 4px;
   border-radius: 20px;
@@ -581,7 +586,7 @@ function focusNextCell(event: KeyboardEvent) {
 
 .qtys {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 

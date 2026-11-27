@@ -1,14 +1,15 @@
 // Stock card maths, shared by the server (what to prepare once a count is finished)
 // and by the page (the same numbers live while counting), so the two always agree.
 //
-// Each product has an ideal quantity per weekday in two places: the back storage
-// ("chambre froide") and the little service fridge in front ("makeline"). Each place
+// Each product has an ideal quantity per weekday in up to three places: the back storage
+// ("chambre froide"), the little service fridge in front ("makeline") and the desserts
+// ("dessert": a short list of its own, counted and made up apart). Each place
 // is counted on its own and topped up to its own ideal: what is missing there is
 // ideal - counted, never below 0. The tasks that follow from the counts are made on
 // the server (server/stock.ts).
 
-export type Location = "chambre" | "makeline";
-export const LOCATIONS: readonly Location[] = ["chambre", "makeline"];
+export type Location = "chambre" | "makeline" | "dessert";
+export const LOCATIONS: readonly Location[] = ["chambre", "makeline", "dessert"];
 
 export type StockItem = {
   id: string;
@@ -17,6 +18,7 @@ export type StockItem = {
   /** Ideal quantity per weekday, keyed "1" (Monday) to "7" (Sunday). A missing day is 0. */
   chambre: Record<string, number>;
   makeline: Record<string, number>;
+  dessert: Record<string, number>;
 };
 
 /** What was counted, per product and place. A missing entry hasn't been counted yet. */
@@ -76,6 +78,7 @@ export type StockLine = {
   /** null: nothing to count in that place on this weekday */
   chambre: LocationLine | null;
   makeline: LocationLine | null;
+  dessert: LocationLine | null;
 };
 
 const byOrder = (a: StockItem, b: StockItem) => a.order - b.order || a.name.localeCompare(b.name);
@@ -91,8 +94,9 @@ export function stockLines(items: StockItem[], counts: StockCounts, weekday: num
     };
     const chambre = line("chambre");
     const makeline = line("makeline");
-    if (!chambre && !makeline) return [];
-    return [{ item, chambre, makeline }];
+    const dessert = line("dessert");
+    if (!chambre && !makeline && !dessert) return [];
+    return [{ item, chambre, makeline, dessert }];
   });
 }
 
